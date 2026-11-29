@@ -10,6 +10,7 @@ from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger, TensorBoardLogger
 
 from AMNLT.models.dc_base_unfolding_trocr_models.model import CTCTrainedCRNN, LightningE2EModelUnfolding #, CTCTrainedVAN # <- appears to be missing
+from AMNLT.utils.dc_base_unfolding_utils.data_preprocessing import IMG_HEIGHT
 from src.ExperimentCommonConfig import experiment_config_from_dict
 from src.dc_base_unfolding_trocr.dataset import CTCDatasetMerged
 
@@ -64,6 +65,8 @@ def train(
 
     # Get datasets
     datamodule = CTCDatasetMerged(config, model_name, allow_downsample=allow_downsample, seed=seed)
+    if datamodule.max_fixed_height is None:
+        datamodule.max_fixed_height = IMG_HEIGHT
     
     if model_name == "cnnt2d":
         # TODO: speed up
