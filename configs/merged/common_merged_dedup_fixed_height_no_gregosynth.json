@@ -1,0 +1,24 @@
+{
+    "name": "common_merged_fixed_height_no_gregosynth",
+    "vocab_name": "common_no_gregosynth",
+    "batch_size": 1,
+    "num_workers": 2,
+    "img_max_width": 3600,
+    "data": [
+        {
+            "dataset_name": "../../../datasets/common_encoding_deduplicated/Einsiedeln_staffLevel",
+            "transcript_format": "music_aware",
+            "resize": [256, null]
+        },
+        {
+            "dataset_name": "../../../datasets/common_encoding_deduplicated/Salzinnes_staffLevel",
+            "transcript_format": "music_aware",
+            "resize": [256, null]
+        },
+        {
+            "dataset_name": "../../../datasets/common_encoding_deduplicated/Solesmes_staffLevel",
+            "transcript_format": "music_aware",
+            "resize": [256, null]
+        }
+    ]
+}
