@@ -5,6 +5,10 @@ on the dataset(s) of the given common config.
 The vocabulary of the checkpoint is always used: it is written to vocab/<config.vocab_name>{w2i,i2w}.npy
 in the current (experiment) directory, so that the datamodule here and test_dan_common.py run from the
 same directory use the token indices the model was trained with.
+
+Validation/test tokens missing from the checkpoint vocabulary are appended to its end. Only the dictionaries
+are extended, not the model (out_categories stays the same), so the model can never predict these tokens and
+they count as errors in the metrics. The training data must not contain such tokens.
 """
 import os
 import json
@@ -35,36 +39,69 @@ torch.backends.cudnn.deterministic = True
 torch.set_float32_matmul_precision('high')
 
 
-def write_checkpoint_vocabulary(w2i, i2w, vocab_name, vocab_dir="vocab"):
+def save_vocabulary(w2i, i2w, vocab_name):
+    os.makedirs("vocab", exist_ok=True)
+    np.save(f"vocab/{vocab_name}w2i.npy", w2i)
+    np.save(f"vocab/{vocab_name}i2w.npy", i2w)
+
+
+def write_checkpoint_vocabulary(w2i, i2w, vocab_name):
     """Stores the checkpoint vocabulary under the name the datamodule loads it from
-    (see check_and_retrieveVocabulary). An existing vocabulary must be identical."""
-    os.makedirs(vocab_dir, exist_ok=True)
-    w2i_path = os.path.join(vocab_dir, f"{vocab_name}w2i.npy")
-    i2w_path = os.path.join(vocab_dir, f"{vocab_name}i2w.npy")
-    if os.path.isfile(w2i_path) or os.path.isfile(i2w_path):
-        existing_w2i = np.load(w2i_path, allow_pickle=True).item()
-        existing_i2w = np.load(i2w_path, allow_pickle=True).item()
-        if existing_w2i != w2i or existing_i2w != i2w:
-            raise ValueError(f"Vocabulary {w2i_path} already exists and differs from the checkpoint vocabulary, "
-                             "run the fine-tuning in a clean experiment directory")
-    else:
-        np.save(w2i_path, w2i)
-        np.save(i2w_path, i2w)
+    (see check_and_retrieveVocabulary). An existing vocabulary must contain the checkpoint vocabulary
+    with the same indices (it can have extra tokens appended by a previous run)."""
+    w2i_path = f"vocab/{vocab_name}w2i.npy"
+    if not os.path.isfile(w2i_path):
+        save_vocabulary(w2i, i2w, vocab_name)
+    elif not w2i.items() <= np.load(w2i_path, allow_pickle=True).item().items():
+        raise ValueError(f"Vocabulary {w2i_path} already exists and differs from the checkpoint vocabulary, "
+                         "run the fine-tuning in a clean experiment directory")
 
 
-def check_tokens_in_vocabulary(datamodule, w2i):
-    datasets = datamodule.train_sets + datamodule.val_sets + datamodule.test_sets
+def collect_tokens(datasets):
     tokens = set()
     for ds in datasets:
-        for sequences in ds.get_gt():
-            tokens.update(sequences)
-    missing = tokens - set(w2i.keys())
+        for sequence in ds.get_gt():
+            tokens.update(sequence)
+    return tokens
+
+
+def extend_vocabulary(model, datamodule):
+    """Appends validation/test tokens missing from the checkpoint vocabulary to its end and sets the
+    dictionaries of the model and of the datasets. Returns the extended (w2i, i2w).
+
+    The new indices are >= out_categories, which is fine for validation/test (the ground truth is only
+    decoded with i2w), but they are not valid as decoder inputs or loss targets. The training set therefore
+    keeps only the tokens known to the model (teacher forcing also samples random tokens from its whole w2i)."""
+    w2i, i2w = dict(model.hparams.w2i), dict(model.hparams.i2w)
+    # The checkpoint vocabulary can already be extended if the checkpoint comes from a previous fine-tuning
+    train_w2i = {token: idx for token, idx in w2i.items() if idx < model.hparams.out_categories}
+    train_i2w = {idx: token for token, idx in train_w2i.items()}
+
+    missing_train = collect_tokens(datamodule.train_sets) - train_w2i.keys()
+    if missing_train:
+        raise ValueError(f"{len(missing_train)} token(s) of the training data cannot be predicted by the "
+                         f"checkpoint model: {sorted(missing_train)[:20]}")
+
+    missing = sorted(collect_tokens(datamodule.val_sets + datamodule.test_sets) - w2i.keys())
     if missing:
-        raise ValueError(f"{len(missing)} token(s) of the fine-tuning data are not in the checkpoint vocabulary: "
-                         f"{sorted(missing)[:20]}")
+        print(f"WARNING: {len(missing)} validation/test token(s) are not in the checkpoint vocabulary, added to its "
+              f"end (the model cannot predict them): {missing}")
+    for idx, token in enumerate(missing, start=max(i2w) + 1):
+        w2i[token] = idx
+        i2w[idx] = token
+
+    # hparams are stored in the fine-tuned checkpoint, so it is loaded with the extended vocabulary
+    model.hparams.w2i, model.hparams.i2w = w2i, i2w
+    model.model.w2i, model.model.i2w = w2i, i2w
+    model.model.config.w2i, model.model.config.i2w = w2i, i2w
+
+    datamodule.train_set.set_dictionaries(train_w2i, train_i2w)
+    datamodule.val_set.set_dictionaries(w2i, i2w)
+    datamodule.test_set.set_dictionaries(w2i, i2w)
+    return w2i, i2w
 
 
-def main(config_path, checkpoint_path, lr=1e-5, gradient_accumulation=16, patience=10, min_delta=0.1,
+def main(config_path, checkpoint_path, lr=1e-5, gradient_accumulation=16, patience=5, min_delta=0.1,
          val_every_n_epochs=1, max_epochs=10000, validate_before=True, threads=2, seed=42):
     """
     config_path: common config with the dataset(s) to fine-tune on
@@ -93,13 +130,12 @@ def main(config_path, checkpoint_path, lr=1e-5, gradient_accumulation=16, patien
     model.configure_optimizers = types.MethodType(configure_optimizers_finetune, model)
 
     # The datamodule must use the vocabulary of the checkpoint
-    w2i, i2w = model.hparams.w2i, model.hparams.i2w
-    write_checkpoint_vocabulary(w2i, i2w, config.vocab_name)
+    write_checkpoint_vocabulary(model.hparams.w2i, model.hparams.i2w, config.vocab_name)
 
     datamodule = AMNLTDatasetMergedDownsampling(config, seed=seed)
-    if datamodule.train_set.w2i != w2i:
-        raise RuntimeError("Datamodule did not load the checkpoint vocabulary")
-    check_tokens_in_vocabulary(datamodule, w2i)
+    w2i, i2w = extend_vocabulary(model, datamodule)
+    # test_dan_common.py loads the vocabulary from this file
+    save_vocabulary(w2i, i2w, config.vocab_name)
 
     finetune_name = f"{config.name}_finetune"
     experiment_name = f"DAN_{finetune_name}"
