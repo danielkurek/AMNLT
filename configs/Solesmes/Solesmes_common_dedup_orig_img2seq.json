@@ -1,0 +1,13 @@
+{
+    "name": "Solesmes_common_orig_img2seq",
+    "vocab_name": "Solesmes_common",
+    "batch_size": 1,
+    "num_workers": 2,
+    "data": [
+        {
+            "dataset_name": "../../../datasets/common_encoding_deduplicated/Solesmes_staffLevel",
+            "transcript_format": "music_aware",
+            "resize": 1.0
+        }
+    ]
+}
